@@ -41,7 +41,8 @@ from umi.common.cv_util import (
 from diffusion_policy.common.pytorch_util import dict_apply
 from diffusion_policy.workspace.base_workspace import BaseWorkspace
 from umi.common.precise_sleep import precise_wait
-from umi.real_world.bimanual_umi_env import BimanualUmiEnv
+from f2f_ap.real_world.umi_env import F2FUmiEnv
+from f2f_ap.real_world.timing import configure_policy
 from umi.real_world.keystroke_counter import (
     KeystrokeCounter, Key, KeyCode
 )
@@ -108,7 +109,7 @@ def solve_sphere_collision(ee_poses, robots_config):
 @click.option('--camera_reorder', '-cr', default='0')
 @click.option('--vis_camera_idx', default=0, type=int, help="Which RealSense camera to visualize.")
 @click.option('--init_joints', '-j', is_flag=True, default=False, help="Whether to initialize robot joint configuration in the beginning.")
-@click.option('--steps_per_inference', '-si', default=6, type=int, help="Action horizon for inference.")
+@click.option('--steps_per_inference', '-si', default=2, type=click.IntRange(min=1), help="Control steps between policy calls.")
 @click.option('--max_duration', '-md', default=2000000, help='Max duration for each epoch in seconds.')
 @click.option('--frequency', '-f', default=10, type=float, help="Control frequency in Hz.")
 @click.option('--command_latency', '-cl', default=0.01, type=float, help="Latency between receiving SapceMouse command to executing on Robot in Sec.")
@@ -147,31 +148,8 @@ def main(input_checkpoint, output, robot_config,
     print("dataset_path:", cfg.task.dataset.dataset_path)
 
     # setup experiment
+    future_steps = configure_policy(cfg, ROOT_DIR, frequency, steps_per_inference)
     dt = 1/frequency
-    print(f'dt: {dt}')
-
-    # HACK fix the issue that caused by the direction change
-    if cfg.policy.policy_type == 'f2f':
-        print('using f2f policy!')
-        default_mask_path = os.path.join(ROOT_DIR, 'data', 'finger_mask', 'mirror_gripper_mask.pt')
-        default_predictor_path = os.path.join(ROOT_DIR, 'outputs', 'flow_predictor', 'model_best.ckpt')
-        if os.path.exists(default_mask_path):
-            cfg.policy.flow_predictor.mask_path = default_mask_path
-        if os.path.exists(default_predictor_path):
-            cfg.policy.flow_predictor.load_path = default_predictor_path
-        
-    else:
-        print(f'using {cfg.policy.policy_type} policy')
-    if cfg.policy.policy_type in ['f2f', 'vlash']:
-        future_steps = cfg.task.latency_steps
-        steps_per_inference = 4
-        print(f'latency_steps: {future_steps}')
-    else:
-        future_steps = 0
-        steps_per_inference = 2
-    # cfg.training.use_ema = False
-    # HACK only change the policy_type when using syc\asyc
-    # cfg.policy.policy_type = 'asyc'
 
     obs_res = get_real_obs_resolution(cfg.task.shape_meta)
     # load fisheye converter
@@ -186,13 +164,9 @@ def main(input_checkpoint, output, robot_config,
             out_fov=sim_fov
         )
 
-    # HACK init the joint
-    init_joints = True
-
-    print("steps_per_inference:", steps_per_inference)
     with SharedMemoryManager() as shm_manager:
         with KeystrokeCounter() as key_counter, \
-            BimanualUmiEnv(
+            F2FUmiEnv(
                 output_dir=output,
                 robots_config=robots_config,
                 grippers_config=grippers_config,
@@ -247,7 +221,7 @@ def main(input_checkpoint, output, robot_config,
             cls = hydra.utils.get_class(cfg._target_)
             workspace = cls(cfg)
             workspace: BaseWorkspace
-            workspace.load_payload(payload, exclude_keys=None, include_keys=None)
+            workspace.load_payload(payload, exclude_keys=("optimizer",), include_keys=None)
 
             policy = workspace.model
             if cfg.training.use_ema:
@@ -381,7 +355,7 @@ def main(input_checkpoint, output, robot_config,
 
                         # deal with timing
                         # the same step actions are always the target for
-                        action_timestamps = (np.arange(len(action), dtype=np.float64) + cfg.task.latency_steps
+                        action_timestamps = (np.arange(len(action), dtype=np.float64) + future_steps
                             ) * dt + obs_timestamps[-1]
                         action_exec_latency = 0.01
                         curr_time = time.time()

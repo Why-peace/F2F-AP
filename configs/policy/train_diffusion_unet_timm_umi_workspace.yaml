@@ -85,7 +85,7 @@ policy:
   contrastive_loss_weight: 0.1
   projection_dim: 512
   ignore_time_diff_threshold: 10
-  policy_type: asyc
+  policy_type: f2f
 
 ema:
   _target_: diffusion_policy.model.diffusion.ema_model.EMAModel

@@ -519,6 +519,7 @@ class BimanualUmiEnv:
                 new_actions,
                 new_timestamps
             )
+        return new_actions, new_timestamps, receive_time
     
     def get_robot_state(self):
         return [robot.get_state() for robot in self.robots]

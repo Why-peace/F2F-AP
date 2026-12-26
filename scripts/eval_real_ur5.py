@@ -22,6 +22,10 @@ Press "S" to stop evaluation and gain control back.
 
 # %%
 import os
+import sys
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT_DIR)
+sys.path.insert(0, os.path.join(ROOT_DIR, "third_party"))
 import pathlib
 import time
 from multiprocessing.managers import SharedMemoryManager
@@ -48,7 +52,8 @@ from umi.common.cv_util import (
 from diffusion_policy.common.pytorch_util import dict_apply
 from diffusion_policy.workspace.base_workspace import BaseWorkspace
 from umi.common.precise_sleep import precise_wait
-from umi.real_world.bimanual_umi_env import BimanualUmiEnv
+from f2f_ap.real_world.umi_env import F2FUmiEnv
+from f2f_ap.real_world.timing import configure_policy
 from umi.real_world.keystroke_counter import (
     KeystrokeCounter, Key, KeyCode
 )
@@ -115,7 +120,7 @@ def solve_sphere_collision(ee_poses, robots_config):
 @click.option('--camera_reorder', '-cr', default='0')
 @click.option('--vis_camera_idx', default=0, type=int, help="Which RealSense camera to visualize.")
 @click.option('--init_joints', '-j', is_flag=True, default=False, help="Whether to initialize robot joint configuration in the beginning.")
-@click.option('--steps_per_inference', '-si', default=6, type=int, help="Action horizon for inference.")
+@click.option('--steps_per_inference', '-si', default=2, type=click.IntRange(min=1), help="Control steps between policy calls.")
 @click.option('--max_duration', '-md', default=2000000, help='Max duration for each epoch in seconds.')
 @click.option('--frequency', '-f', default=10, type=float, help="Control frequency in Hz.")
 @click.option('--command_latency', '-cl', default=0.01, type=float, help="Latency between receiving SapceMouse command to executing on Robot in Sec.")
@@ -153,6 +158,7 @@ def main(input, output, robot_config,
     print("dataset_path:", cfg.task.dataset.dataset_path)
 
     # setup experiment
+    future_steps = configure_policy(cfg, ROOT_DIR, frequency, steps_per_inference)
     dt = 1/frequency
 
     obs_res = get_real_obs_resolution(cfg.task.shape_meta)
@@ -168,11 +174,10 @@ def main(input, output, robot_config,
             out_fov=sim_fov
         )
 
-    print("steps_per_inference:", steps_per_inference)
     with SharedMemoryManager() as shm_manager:
         with Spacemouse(shm_manager=shm_manager) as sm, \
             KeystrokeCounter() as key_counter, \
-            BimanualUmiEnv(
+            F2FUmiEnv(
                 output_dir=output,
                 robots_config=robots_config,
                 grippers_config=grippers_config,
@@ -185,7 +190,7 @@ def main(input, output, robot_config,
                 # latency
                 camera_obs_latency=0.17,
                 # obs
-                camera_obs_horizon=cfg.task.shape_meta.obs.camera0_rgb.horizon,
+                camera_obs_horizon=cfg.task.shape_meta.obs.camera0_rgb.predictor_horizon,
                 robot_obs_horizon=cfg.task.shape_meta.obs.robot0_eef_pos.horizon,
                 gripper_obs_horizon=cfg.task.shape_meta.obs.robot0_gripper_width.horizon,
                 no_mirror=no_mirror,
@@ -227,7 +232,7 @@ def main(input, output, robot_config,
             cls = hydra.utils.get_class(cfg._target_)
             workspace = cls(cfg)
             workspace: BaseWorkspace
-            workspace.load_payload(payload, exclude_keys=None, include_keys=None)
+            workspace.load_payload(payload, exclude_keys=("optimizer",), include_keys=None)
 
             policy = workspace.model
             if cfg.training.use_ema:
@@ -243,7 +248,7 @@ def main(input, output, robot_config,
             policy.eval().to(device)
 
             print("Warming up policy inference")
-            obs = env.get_obs()
+            obs = env.get_obs(future_steps=future_steps)
             episode_start_pose = list()
             for robot_id in range(len(robots_config)):
                 pose = np.concatenate([
@@ -462,7 +467,7 @@ def main(input, output, robot_config,
                         t_cycle_end = t_start + (iter_idx + steps_per_inference) * dt
 
                         # get obs
-                        obs = env.get_obs()
+                        obs = env.get_obs(future_steps=future_steps)
                         obs_timestamps = obs['timestamp']
                         print(f'Obs latency {time.time() - obs_timestamps[-1]}')
 
@@ -500,7 +505,7 @@ def main(input, output, robot_config,
 
                         # deal with timing
                         # the same step actions are always the target for
-                        action_timestamps = (np.arange(len(action), dtype=np.float64)
+                        action_timestamps = (np.arange(len(action), dtype=np.float64) + future_steps
                             ) * dt + obs_timestamps[-1]
                         print(dt)
                         action_exec_latency = 0.01

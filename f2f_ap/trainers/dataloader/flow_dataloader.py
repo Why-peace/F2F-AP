@@ -20,7 +20,8 @@ def get_dataloader(dataset, mode, num_workers, batch_size):
 class FlowDataset(Dataset):
     def __init__(
         self, lmdb_path, img_size, seq_len=12, horizon=15, 
-        downsample_steps=1, finger_path=None, hm_size=56, sigma=1.0
+        downsample_steps=1, finger_path=None, hm_size=56, sigma=1.0,
+        align_horizon=False
     ):
         """
         pt_path: dataset .pt file
@@ -38,7 +39,11 @@ class FlowDataset(Dataset):
         
         # global index map
         self.seq_len = seq_len
-        self.horizon = horizon
+        # Legacy configs counted the current frame as the first sample.
+        intervals = horizon if align_horizon else horizon - 1
+        if intervals < 0 or downsample_steps <= 0:
+            raise ValueError('Invalid flow prediction horizon or stride')
+        self.future_offset = intervals * downsample_steps
         self.img_size = img_size
         self.finger_path = finger_path
         self.hm_size = hm_size
@@ -114,10 +119,8 @@ class FlowDataset(Dataset):
                 imgs = random_paste_finger_mask(imgs, self.finger_path)
             imgs = torch.stack(imgs, dim=0)  # [seq_len, H, W, C]
             
-            if local_idx+(self.horizon-1)*self.downsample_steps >= self.length[dataset_name]:
-                end_key = f"{dataset_name}_flow_{self.length[dataset_name]-1:05d}".encode("ascii")
-            else:
-                end_key = f"{dataset_name}_flow_{local_idx+(self.horizon-1)*self.downsample_steps:05d}".encode("ascii")
+            end_idx = min(local_idx + self.future_offset, self.length[dataset_name] - 1)
+            end_key = f"{dataset_name}_flow_{end_idx:05d}".encode("ascii")
             begin_key = f"{dataset_name}_flow_{local_idx:05d}".encode("ascii")
             coords_begin = pickle.loads(txn.get(begin_key)) # [4, 2]
             coords_end = pickle.loads(txn.get(end_key))     # [4, 2]

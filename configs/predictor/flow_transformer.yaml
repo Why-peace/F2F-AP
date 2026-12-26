@@ -87,6 +87,7 @@ dataset_cfg:
   img_size: ${img_size}
   seq_len: 6
   horizon: 4
+  align_horizon: false  # legacy horizon includes the current frame
   downsample_steps: 6
   finger_path: data/finger_mask/_inpainted
   hm_size: 56

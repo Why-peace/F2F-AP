@@ -15,7 +15,6 @@ import pathlib
 from torch.utils.data import DataLoader
 import copy
 import random
-import wandb
 import pickle
 import tqdm
 import numpy as np
@@ -32,6 +31,14 @@ from diffusion_policy.model.common.lr_scheduler import get_scheduler
 from accelerate import Accelerator
 
 OmegaConf.register_new_resolver("eval", eval, replace=True)
+
+def policy_param_groups(policy, encoder_lr):
+    """Keep the reduced encoder LR and include every other trainable parameter."""
+    encoder = [p for p in policy.obs_encoder.parameters() if p.requires_grad]
+    encoder_ids = {id(p) for p in encoder}
+    other = [p for p in policy.parameters() if p.requires_grad and id(p) not in encoder_ids]
+    return [{'params': other}, {'params': encoder, 'lr': encoder_lr}]
+
 
 class TrainDiffusionUnetImageWorkspace(BaseWorkspace):
     include_keys = ['global_step', 'epoch']
@@ -54,24 +61,8 @@ class TrainDiffusionUnetImageWorkspace(BaseWorkspace):
             self.ema_model = copy.deepcopy(self.model)
 
         # configure training state
-        # self.optimizer = hydra.utils.instantiate(
-        #     cfg.optimizer, params=self.model.parameters())
-
-        obs_encorder_lr = cfg.optimizer.lr
-        if cfg.policy.obs_encoder.pretrained:
-            obs_encorder_lr *= 0.1
-            print('==> reduce pretrained obs_encorder\'s lr')
-        obs_encorder_params = list()
-        for param in self.model.obs_encoder.parameters():
-            if param.requires_grad:
-                obs_encorder_params.append(param)
-        print(f'obs_encorder params: {len(obs_encorder_params)}')
-        param_groups = [
-            {'params': self.model.model.parameters()},
-            {'params': obs_encorder_params, 'lr': obs_encorder_lr}
-        ]
-        # self.optimizer = hydra.utils.instantiate(
-        #     cfg.optimizer, params=param_groups)
+        encoder_lr = cfg.optimizer.lr * (0.1 if cfg.policy.obs_encoder.pretrained else 1.0)
+        param_groups = policy_param_groups(self.model, encoder_lr)
         optimizer_cfg = OmegaConf.to_container(cfg.optimizer, resolve=True)
         optimizer_cfg.pop('_target_')
         self.optimizer = torch.optim.AdamW(
@@ -88,6 +79,7 @@ class TrainDiffusionUnetImageWorkspace(BaseWorkspace):
             self.exclude_keys = ['optimizer']
 
     def run(self):
+        import wandb
         cfg = copy.deepcopy(self.cfg)
 
         accelerator = Accelerator(log_with='wandb')

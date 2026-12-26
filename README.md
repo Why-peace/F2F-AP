@@ -90,6 +90,10 @@ python scripts/train_policy.py \
   logging.mode=offline
 ```
 
+The default policy is `f2f`. Pass `policy.policy_type=asyc` for the asynchronous ablation. Two six-frame windows (1–6 and 2–7) produce flow overlays on frames 6 and 7. To check sampling and inference offline, run `python tests/test_f2f.py` from the repository root.
+
+Training preserves the original offsets by default. The policy shifts by 4 replay frames and the predictor uses (4 − 1) × 6 = 18 source frames. For a four-action-step horizon at 60 Hz with stride 6, train the predictor with `dataset_cfg.align_horizon=true` and the policy with `task.align_horizon=true`. Both then shift by 24 frames. Set `policy.flow_predictor.load_path` to the matching predictor checkpoint.
+
 For real-world evaluation, edit `configs/real_world/eval_robots_config.yaml` with your robot IPs and calibration, then run:
 
 ```bash
@@ -98,6 +102,8 @@ python scripts/eval_real_ur5_no_space_mouse.py \
   -i outputs/policy/YOUR_POLICY_CHECKPOINT.ckpt \
   -o outputs/real_world
 ```
+
+Both UR5 entry points default to 10 Hz control and one inference every two steps (target 5 Hz). Set `--steps_per_inference` to change cadence independently of the checkpoint's lookahead. With four steps, F2F and VLASH schedule the first action 400 ms after the observation timestamp. The deployment adapter estimates future poses and gripper widths from submitted waypoints and holds the latest available state when the plan runs out. Verify calibration and timing before hardware trials. Use `--init_joints` only when initial joint motion is intended.
 
 ## Data Processing Utilities
 

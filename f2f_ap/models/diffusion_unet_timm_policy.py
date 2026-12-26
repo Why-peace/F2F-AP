@@ -66,11 +66,11 @@ class DiffusionUnetTimmPolicy(BaseImagePolicy):
             n_groups=n_groups,
             cond_predict_scale=cond_predict_scale
         )
-        # HACK turn off the clip loss when false
-        self.clip_or_not = True
+        self.clip_or_not = contrastive_loss_weight != 0
 
         self.obs_encoder = obs_encoder
         self.flow_predictor = flow_predictor
+        self.frozen_flow_predictor = frozen_flow_predictor
         self.model = model
         self.noise_scheduler = noise_scheduler
         self.normalizer = LinearNormalizer()
@@ -81,11 +81,11 @@ class DiffusionUnetTimmPolicy(BaseImagePolicy):
         self.input_pertub = input_pertub
         self.inpaint_fixed_action_prefix = inpaint_fixed_action_prefix
         self.train_diffusion_n_samples = int(train_diffusion_n_samples)
-        self.obs_horizon = 2
-        self.predictor_input_len = 6
+        self.obs_horizon = obs_horizon
+        self.predictor_input_len = predictor_input_len
         self.contrastive_loss_weight = contrastive_loss_weight
         self.ignore_time_diff_threshold = ignore_time_diff_threshold
-        if policy_type == 'f2f' and self.clip_or_not:
+        if policy_type == 'f2f':
             self.logit_scale = nn.Parameter(torch.ones([]) * np.log(1 / 0.07))
             self.pred_projector = nn.Sequential(
                 nn.Linear(obs_feature_dim, projection_dim),
@@ -97,6 +97,10 @@ class DiffusionUnetTimmPolicy(BaseImagePolicy):
                 nn.GELU(),
                 nn.Linear(projection_dim, projection_dim)
             )
+            if not self.clip_or_not:
+                self.pred_projector.requires_grad_(False)
+                self.gt_projector.requires_grad_(False)
+                self.logit_scale.requires_grad_(False)
         self.policy_type = policy_type
         self.kwargs = kwargs
 
@@ -110,6 +114,27 @@ class DiffusionUnetTimmPolicy(BaseImagePolicy):
 
         self.rtc_past_action = None
         self.rtc_past_poses = None
+
+    def train(self, mode=True):
+        super().train(mode)
+        if self.frozen_flow_predictor and self.flow_predictor is not None:
+            self.flow_predictor.eval()
+        return self
+
+    def _flow_observations(self, obs):
+        # Keep the original window intact for sampling after the training step.
+        frames = obs['camera0_rgb']
+        required = self.obs_horizon + self.predictor_input_len - 1
+        if frames.size(1) != required:
+            raise ValueError(f"F2F requires {required} frames, got {frames.size(1)}")
+        imgs = torch.stack([
+            self.flow_predictor.reconstruct(frames[:, i:i + self.predictor_input_len])
+            for i in range(self.obs_horizon)
+        ], dim=1)
+        result = dict(obs)
+        result.pop('future_camera0_rgb', None)
+        result['camera0_rgb'] = imgs
+        return result
 
     # ========= inference  ============
     def conditional_sample(self, 
@@ -160,10 +185,8 @@ class DiffusionUnetTimmPolicy(BaseImagePolicy):
         result: must include "action" key
         """
         if self.policy_type == 'f2f':
-            imgs = torch.zeros_like(obs_dict['camera0_rgb'][:, -self.obs_horizon:, ...])       
-            for i in range(self.obs_horizon):
-                imgs[:, i] = self.flow_predictor.reconstruct(obs_dict['camera0_rgb'][:, i : i + self.predictor_input_len])
-            obs_dict['camera0_rgb'] = imgs
+            obs_dict = self._flow_observations(obs_dict)
+            imgs = obs_dict['camera0_rgb']
 
             n = imgs.shape[0]
             k = np.random.randint(0, n)
@@ -316,18 +339,18 @@ class DiffusionUnetTimmPolicy(BaseImagePolicy):
 
     def compute_loss(self, batch):
         # normalize input
+        obs = batch['obs']
+        future_rgb = obs.get('future_camera0_rgb')
         gt_obs_rgb = None
         if self.policy_type == 'f2f':
-            if 'future_camera0_rgb' in batch['obs']:
-                gt_obs_rgb = batch['obs']['future_camera0_rgb'][:, -self.obs_horizon:, ...].detach().clone()
-
-            imgs = torch.zeros_like(batch['obs']['camera0_rgb'][:, -self.obs_horizon:, ...])       
-            for i in range(self.obs_horizon):
-                imgs[:, i] = self.flow_predictor.reconstruct(batch['obs']['camera0_rgb'][:, i : i + self.predictor_input_len])
-            batch['obs']['camera0_rgb'] = imgs
+            if self.clip_or_not:
+                if future_rgb is None:
+                    raise ValueError('F2F contrastive training requires future_camera0_rgb')
+                gt_obs_rgb = future_rgb[:, -self.obs_horizon:].detach()
+            obs = self._flow_observations(obs)
 
         assert 'valid_mask' not in batch
-        nobs = self.normalizer.normalize(batch['obs'])
+        nobs = self.normalizer.normalize(obs)
         nactions = self.normalizer['action'].normalize(batch['action'])
         
         assert self.obs_as_global_cond
@@ -335,7 +358,7 @@ class DiffusionUnetTimmPolicy(BaseImagePolicy):
 
         # contrastive loss
         if gt_obs_rgb is not None and self.clip_or_not:
-            gt_obs_dict = dict(batch['obs'])
+            gt_obs_dict = dict(obs)
             gt_obs_dict['camera0_rgb'] = gt_obs_rgb
             nobs_gt = self.normalizer.normalize(gt_obs_dict)
             with torch.no_grad():
@@ -425,7 +448,7 @@ class DiffusionUnetTimmPolicy(BaseImagePolicy):
         loss = reduce(loss, 'b ... -> b (...)', 'mean')
         loss = loss.mean()
 
-        if self.policy_type == 'f2f' and self.clip_or_not:
+        if gt_obs_rgb is not None:
             return loss + self.contrastive_loss_weight * clip_loss
         else:
             return loss
